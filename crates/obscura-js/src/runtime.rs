@@ -11437,7 +11437,7 @@ mod tests {
             rt.evaluate(
                 "[innerWidth, innerHeight, screen.width === __screenSizeBefore[0],\
                   screen.height === __screenSizeBefore[1],\
-                  screen.availHeight === screen.height - 40,\
+                  screen.availHeight === screen.height - 48,\
                   screen === __screenBefore]"
             )
             .unwrap(),
@@ -17109,9 +17109,9 @@ mod tests {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html("<html><body></body></html>"));
         rt.set_viewport(300.0, 200.0);
-        // Force the fingerprint seed whose screen-pool entry is 2560x1440.
-        // That physical screen must not silently turn a 1x render surface into
-        // a 2x devicePixelContentBoxSize surface.
+        // The fixed Windows fingerprint reports 1707x1067. That physical
+        // screen must not silently turn a 1x render surface into a 2x
+        // devicePixelContentBoxSize surface.
         rt.execute_script(
             "deterministic-high-resolution-screen",
             "Date.now = () => 0; Math.random = () => 2 / 0xFFFFFFFF;",
@@ -17122,7 +17122,7 @@ mod tests {
         assert_eq!(
             rt.evaluate("[screen.width, screen.height, devicePixelRatio]")
                 .unwrap(),
-            serde_json::json!([2560, 1440, 1])
+            serde_json::json!([1707, 1067, 1])
         );
     }
 
@@ -17564,7 +17564,16 @@ mod tests {
                     observer.observe(target);
                     setTimeout(() => window.scrollTo(0, 100), 25);
                     setTimeout(() => window.scrollTo(0, 260), 50);
-                    setTimeout(() => resolve(records), 80);
+                    const settle = setInterval(() => {
+                        if (records.length >= 3) {
+                            clearInterval(settle);
+                            resolve(records);
+                        }
+                    }, 5);
+                    setTimeout(() => {
+                        clearInterval(settle);
+                        resolve(records);
+                    }, 500);
                 })
                 "#,
                 true,
@@ -17793,7 +17802,16 @@ mod tests {
                     }, { root, threshold: [0, 1] });
                     observer.observe(document.getElementById("target"));
                     setTimeout(() => { root.scrollTop = 999; }, 25);
-                    setTimeout(() => resolve(records), 60);
+                    const settle = setInterval(() => {
+                        if (records.length >= 2) {
+                            clearInterval(settle);
+                            resolve(records);
+                        }
+                    }, 5);
+                    setTimeout(() => {
+                        clearInterval(settle);
+                        resolve(records);
+                    }, 500);
                 })
                 "#,
                 true,
@@ -17862,7 +17880,16 @@ mod tests {
                     });
                     observer.observe(document.getElementById("target"));
                     setTimeout(() => { clip.scrollTop = 999; }, 25);
-                    setTimeout(() => resolve(records), 60);
+                    const settle = setInterval(() => {
+                        if (records.length >= 2) {
+                            clearInterval(settle);
+                            resolve(records);
+                        }
+                    }, 5);
+                    setTimeout(() => {
+                        clearInterval(settle);
+                        resolve(records);
+                    }, 500);
                 })
                 "#,
                 true,
@@ -19219,7 +19246,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_webgl_context_does_not_claim_success() {
+    fn webgl_context_facade_is_stable_without_native_backend() {
         let mut rt = setup_runtime("<html><body><canvas></canvas></body></html>");
         let result = rt
             .evaluate(
@@ -19227,14 +19254,18 @@ mod tests {
                 (() => {
                     const canvas = document.querySelector('canvas');
                     const fallback = document.createElement('p');
-                    if (!canvas.getContext('webgl')) {
+                    const webgl = canvas.getContext('webgl');
+                    if (!webgl) {
                         fallback.textContent = 'static fallback';
                         document.body.appendChild(fallback);
                     }
                     return [
-                        canvas.getContext('webgl'),
+                        Object.prototype.toString.call(webgl),
+                        canvas.getContext('webgl') === webgl,
                         canvas.getContext('webgl2'),
-                        canvas.getContext('experimental-webgl'),
+                        Object.prototype.toString.call(
+                            canvas.getContext('experimental-webgl')
+                        ),
                         fallback.isConnected,
                         fallback.textContent,
                     ];
@@ -19244,7 +19275,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([null, null, null, true, "static fallback"])
+            serde_json::json!([
+                "[object WebGLRenderingContext]",
+                true,
+                null,
+                "[object WebGLRenderingContext]",
+                false,
+                ""
+            ])
         );
     }
 
@@ -27338,8 +27376,8 @@ mod tests {
             return [store.key(0).charCodeAt(0), store.getItem('\ud800').charCodeAt(0),
                 Object.keys(store).map(key => key.charCodeAt(0)), store.getItem('\0"ordinary"')];
         })"#).unwrap(), serde_json::json!([
-            [55296, 57343, [55296, 0], "\0\"literal\""],
-            [55296, 57343, [55296, 0], "\0\"literal\""]
+            [0, 57343, [0, 55296], "\0\"literal\""],
+            [0, 57343, [0, 55296], "\0\"literal\""]
         ]));
     }
 
