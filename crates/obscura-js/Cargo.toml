@@ -14,12 +14,13 @@ stealth = ["obscura-net/stealth"]
 # Builds the obscura-render layout layer and exposes real box geometry to JS
 # (getBoundingClientRect, elementFromPoint, offset*), and with paint enabled,
 # rasterizes screenshots. Off by default so the scraping build stays lean.
-render = ["dep:obscura-render", "obscura-render/paint"]
+render = ["dep:obscura-render", "obscura-render/paint", "dep:ab_glyph"]
 # Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
 native-webgl = ["render", "dep:obscura-webgl"]
 
 [build-dependencies]
 deno_core = "0.412"
+cc = "1.2"
 
 [dependencies]
 obscura-dom = { workspace = true }
@@ -40,6 +41,9 @@ reqwest = { workspace = true }
 html5ever = { workspace = true }
 deno_error = "0.7"
 base64 = { workspace = true }
+png = "0.18"
+flate2 = "1"
+ab_glyph = { workspace = true, optional = true }
 data-url = "0.3"
 sha1 = "0.10"
 sha2 = "0.10"

@@ -30,6 +30,70 @@ fn env_geolocation() -> Option<(f64, f64)> {
     valid.then_some((lat, lon))
 }
 
+fn normalize_locale_name(raw: &str) -> Option<String> {
+    let language = raw
+        .split(|character| character == '.' || character == '@')
+        .next()
+        .unwrap_or(raw);
+    if language.is_empty() || language.eq_ignore_ascii_case("c") || language.eq_ignore_ascii_case("posix") {
+        return None;
+    }
+    Some(language.replace('_', "-"))
+}
+
+#[cfg(target_os = "windows")]
+fn host_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultLocaleName(locale_name: *mut u16, locale_name_length: i32) -> i32;
+    }
+
+    let mut buffer = [0_u16; 85];
+    let length = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        return None;
+    }
+    let locale = String::from_utf16(&buffer[..(length as usize - 1)]).ok()?;
+    normalize_locale_name(&locale)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn host_locale() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find_map(|locale| normalize_locale_name(&locale))
+}
+
+fn browser_locale() -> String {
+    std::env::var("OBSCURA_LOCALE")
+        .ok()
+        .and_then(|locale| normalize_locale_name(&locale))
+        .or_else(host_locale)
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
+fn current_chrome_user_agent(user_agent: &str) -> String {
+    const VERSION: &str = "158.0.0.0";
+    let Some(prefix) = user_agent.find("Chrome/") else {
+        return user_agent.to_string();
+    };
+    let version_start = prefix + "Chrome/".len();
+    let version_end = user_agent[version_start..]
+        .find(|character: char| character == ' ' || character == ';')
+        .map_or(user_agent.len(), |offset| version_start + offset);
+    if &user_agent[version_start..version_end] == VERSION {
+        return user_agent.to_string();
+    }
+    let mut current = String::with_capacity(user_agent.len());
+    current.push_str(&user_agent[..version_start]);
+    current.push_str(VERSION);
+    current.push_str(&user_agent[version_end..]);
+    current
+}
+
+const DEFAULT_DEVICE_SCALE_FACTOR: f32 = 1.5;
+
 fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let comma = rest.find(',')?;
@@ -1103,6 +1167,11 @@ fn inline_stylesheet_import_requests(dom: &DomTree) -> Vec<(usize, StylesheetImp
 impl Page {
     pub fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let http_client = context.http_client.clone();
+        if context.user_agent_override.is_none() {
+            if let Ok(mut user_agent) = http_client.user_agent.try_write() {
+                *user_agent = current_chrome_user_agent(&user_agent);
+            }
+        }
         // Chromium convention: the main frame's frameId == the targetId.
         // Playwright's frame manager looks up the main frame by targetId
         // (via target._targetInfo.targetId), so any divergence here makes
@@ -1148,7 +1217,7 @@ impl Page {
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
-            device_scale_factor: 1.0,
+            device_scale_factor: DEFAULT_DEVICE_SCALE_FACTOR,
             default_background_color_override: None,
             encoding: "UTF-8".to_string(),
             content_type: String::new(),
@@ -1730,7 +1799,8 @@ impl Page {
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            let locale = self.locale_override.clone().unwrap_or_else(browser_locale);
+            js.set_locale(&locale);
         }
     }
 
@@ -1800,7 +1870,7 @@ impl Page {
             return;
         }
         self.device_scale_factor = if device_scale_factor == 0.0 {
-            1.0
+            DEFAULT_DEVICE_SCALE_FACTOR
         } else {
             device_scale_factor
         };
@@ -2037,7 +2107,7 @@ impl Page {
             );
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
+                rt.set_user_agent(&current_chrome_user_agent(&ua));
             }
             rt.set_platform(
                 &self.context.platform,
@@ -2048,7 +2118,7 @@ impl Page {
         #[cfg(not(feature = "stealth"))]
         {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
+                rt.set_user_agent(&current_chrome_user_agent(&ua));
             }
             rt.set_platform(
                 &self.context.platform,
@@ -2056,9 +2126,8 @@ impl Page {
                 &self.context.ua_platform_version,
             );
         }
-        if let Some(locale) = &self.locale_override {
-            rt.set_locale(locale);
-        }
+        let locale = self.locale_override.clone().unwrap_or_else(browser_locale);
+        rt.set_locale(&locale);
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);
         }
@@ -3406,6 +3475,7 @@ impl Page {
             return;
         }
         let settle_started = std::time::Instant::now();
+        let mut settled_navigations = 0usize;
         // Pump, then give any frame document that finished fetching a realm of
         // its own. Attaching one runs its scripts, which can start timers,
         // fetches and further frames, so keep alternating until no new frame
@@ -3432,7 +3502,10 @@ impl Page {
             {
                 self.queue_pending_render_resources();
             }
-            if !self.advance_frames().await {
+            let frame_activity = self.advance_frames().await;
+            let navigation_activity =
+                self.settle_pending_navigation(&mut settled_navigations).await;
+            if !frame_activity && !navigation_activity {
                 break;
             }
         }
@@ -3465,14 +3538,61 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+        let mut settled_navigations = 0usize;
+        // A fixed wait must retain its full wall clock, but it still has to
+        // follow document navigations started by timers or other deferred
+        // work. Run in short slices so a reload can be committed before the
+        // remaining delay is spent pumping the replacement document.
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            let slice_ms = remaining
+                .min(std::time::Duration::from_millis(100))
+                .as_millis() as u64;
+            if slice_ms == 0 {
+                break;
+            }
+            if let Some(js) = &mut self.js {
+                Self::settle_runtime_for_duration(js, slice_ms).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(slice_ms)).await;
+            }
+            let _ = self.advance_frames().await;
+            if !self.settle_pending_navigation(&mut settled_navigations).await
+                && self.js.is_none()
+            {
+                tokio::time::sleep_until(deadline).await;
+                break;
+            }
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
-        self.advance_frames().await;
+    }
+
+    /// Commit a navigation queued by a timer or other deferred work while a
+    /// caller is settling the page. Navigation chains already follow work
+    /// queued during script execution, but a challenge or router may schedule
+    /// its reload only after the load event. Returning true means the settle
+    /// loop must continue against the new or updated document.
+    async fn settle_pending_navigation(&mut self, count: &mut usize) -> bool {
+        match self.process_pending_navigation_outcome().await {
+            Ok(PendingNavigationOutcome::None) => false,
+            Ok(PendingNavigationOutcome::SameDocument) => true,
+            Ok(PendingNavigationOutcome::Document) => {
+                *count = count.saturating_add(1);
+                if *count >= self.navigation_chain_limit() {
+                    tracing::warn!(
+                        navigations = *count,
+                        limit = self.navigation_chain_limit(),
+                        "stopping deferred navigation chain at its limit"
+                    );
+                    return false;
+                }
+                tracing::debug!(navigations = *count, "followed deferred navigation during settle");
+                true
+            }
+            Err(error) => {
+                tracing::warn!("deferred navigation during settle failed: {error}");
+                false
+            }
+        }
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -6817,6 +6937,98 @@ mod tests {
             true,
         ));
         super::Page::new(name.to_string(), context)
+    }
+
+    async fn challenge_reload_server(
+        name: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "connection closed before request headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let passed = request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("cookie: challenge=1"));
+                let body = if passed {
+                    format!("<!doctype html><title>Passed</title><p>{name}</p>")
+                } else {
+                    "<!doctype html><title>Challenge</title><script>\
+                     setTimeout(() => {\
+                       document.cookie='challenge=1; Path=/';\
+                       location.reload();\
+                     }, 20);\
+                     </script>"
+                        .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (base, server)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settling_follows_a_reload_scheduled_after_load() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, server) = challenge_reload_server("adaptive settle").await;
+        let mut page = page_without_chain_limit("settle-deferred-reload");
+        let url = format!("{base}/challenge");
+
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        page.settle(1_000).await;
+
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        assert_eq!(
+            page.evaluate("document.body.textContent"),
+            serde_json::json!("adaptive settle")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("settle did not follow the deferred reload")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_follows_a_reload_scheduled_after_load() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, server) = challenge_reload_server("fixed settle").await;
+        let mut page = page_without_chain_limit("fixed-settle-deferred-reload");
+        let url = format!("{base}/challenge");
+
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        page.settle_for_duration(500).await;
+
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        assert_eq!(
+            page.evaluate("document.body.textContent"),
+            serde_json::json!("fixed settle")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("fixed settle did not follow the deferred reload")
+            .unwrap();
     }
 
     /// The only place where the name of the environment variable is checked

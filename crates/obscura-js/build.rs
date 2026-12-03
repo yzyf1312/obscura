@@ -1,11 +1,69 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+fn find_v8_include_dir() -> Option<PathBuf> {
+    for key in ["DEP_V8_INCLUDE_DIR", "V8_INCLUDE_DIR"] {
+        if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
+            if path.join("v8-template.h").is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))?;
+    let registry_src = cargo_home.join("registry").join("src");
+    for registry in std::fs::read_dir(registry_src).ok()?.flatten() {
+        for package in std::fs::read_dir(registry.path()).ok()?.flatten() {
+            let name = package.file_name();
+            if !name.to_string_lossy().starts_with("v8-") {
+                continue;
+            }
+            let include = package.path().join("v8").join("include");
+            if include.join("v8-template.h").is_file() {
+                return Some(include);
+            }
+        }
+    }
+    None
+}
+
+fn build_v8_shim() {
+    let include = find_v8_include_dir()
+        .expect("could not locate the rusty_v8 include directory");
+    let crate_src = include
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("rusty_v8 include path must have a package root")
+        .join("src");
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .file("src/v8_shim.cc")
+        .include(&include)
+        .include(&crate_src)
+        .warnings(false);
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.compiler(
+            std::env::var_os("CXX")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("clang-cl")),
+        );
+        build.flag_if_supported("/std:c++20");
+        build.flag_if_supported("/Zc:__cplusplus");
+    } else {
+        build.flag_if_supported("-std=c++20");
+    }
+    build.compile("obscura_v8_shim");
+    println!("cargo:rerun-if-changed=src/v8_shim.cc");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
     println!("cargo:rerun-if-changed=build.rs");
+    build_v8_shim();
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let snapshot_path = out_dir.join("OBSCURA_SNAPSHOT.bin");

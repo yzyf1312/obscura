@@ -23032,7 +23032,7 @@ mod tests {
             const dispatched = window.dispatchEvent(new Event('beforeinput', {cancelable:true}));
             return [defaults, calls, dispatched, window.onbeforeinput === handler];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([["function","function"],1,false,true]));
+        assert_eq!(result, serde_json::json!([["function","object"],1,false,true]));
     }
 
     #[test]
@@ -29929,6 +29929,49 @@ mod tests {
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(rt.evaluate("__rejectionEvents").unwrap(),
             serde_json::json!(["unhandled", "handled"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unhandled_rejection_reports_unless_prevented() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_runtime_events_enabled(true);
+        rt.execute_script("rejection-reporting", r#"
+            globalThis.__rejectionDefaultPrevented = [];
+            globalThis.__preventRejection = false;
+            addEventListener('unhandledrejection', event => {
+                __rejectionDefaultPrevented.push(event.defaultPrevented);
+                if (__preventRejection) event.preventDefault();
+            });
+            Promise.reject(new TypeError('Failed to fetch'));
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+
+        let events = rt.take_pending_runtime_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Exception(exception)
+                if exception.name == "TypeError"
+                    && exception.description.contains("Failed to fetch")
+        )));
+        assert_eq!(
+            rt.evaluate("__rejectionDefaultPrevented").unwrap(),
+            serde_json::json!([false])
+        );
+
+        rt.execute_script("prevented-rejection", r#"
+            __preventRejection = true;
+            Promise.reject(new TypeError('suppressed'));
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert!(!rt.take_pending_runtime_events().iter().any(|event| matches!(
+            event,
+            RuntimeEvent::Exception(exception)
+                if exception.description.contains("suppressed")
+        )));
+        assert_eq!(
+            rt.evaluate("__rejectionDefaultPrevented").unwrap(),
+            serde_json::json!([false, false])
+        );
     }
 
     /// #699: an unhandled rejection from a failed dynamic import is page-local

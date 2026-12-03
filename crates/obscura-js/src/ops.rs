@@ -2790,6 +2790,470 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+#[op2(fast)]
+fn op_performance_now(state: &OpState) -> f64 {
+    let shared = state.borrow::<SharedState>();
+    shared.borrow().navigation_timing.origin.elapsed().as_secs_f64() * 1_000.0
+}
+
+fn png_crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in parts.iter().flat_map(|part| part.iter()).copied() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    output.extend_from_slice(kind);
+    output.extend_from_slice(data);
+    output.extend_from_slice(&png_crc32(&[kind, data]).to_be_bytes());
+}
+
+fn png_decodes(encoded: &[u8]) -> bool {
+    let decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let Some(size) = reader.output_buffer_size() else {
+        return false;
+    };
+    let mut pixels = vec![0; size];
+    reader.next_frame(&mut pixels).is_ok() && reader.finish().is_ok()
+}
+
+fn chrome_zlib_png(mut encoded: Vec<u8>) -> Vec<u8> {
+    if encoded.len() < 8 || &encoded[..8] != b"\x89PNG\r\n\x1a\n" {
+        return encoded;
+    }
+
+    let mut offset = 8;
+    let mut idat = Vec::new();
+    while offset + 12 <= encoded.len() {
+        let length = u32::from_be_bytes([
+            encoded[offset],
+            encoded[offset + 1],
+            encoded[offset + 2],
+            encoded[offset + 3],
+        ]) as usize;
+        let Some(next) = offset.checked_add(12).and_then(|end| end.checked_add(length)) else {
+            return encoded;
+        };
+        if next > encoded.len() {
+            return encoded;
+        }
+        if &encoded[offset + 4..offset + 8] == b"IDAT" {
+            idat.extend_from_slice(&encoded[offset + 8..offset + 8 + length]);
+        }
+        offset = next;
+    }
+
+    if idat.len() < 7 || idat[2] & 1 != 1 {
+        return encoded;
+    }
+
+    let split = idat.len();
+    let mut chrome_zlib = Vec::with_capacity(idat.len() + 6);
+    chrome_zlib.extend_from_slice(&idat[..2]);
+    chrome_zlib.push(idat[2] & 0xfe);
+    chrome_zlib.extend_from_slice(&idat[3..idat.len() - 4]);
+    chrome_zlib.extend_from_slice(&[0, 0, 0xff, 0xff, 3, 0]);
+    chrome_zlib.extend_from_slice(&idat[idat.len() - 4..]);
+
+    let mut rewritten = Vec::with_capacity(encoded.len() + 8);
+    rewritten.extend_from_slice(&encoded[..8]);
+    offset = 8;
+    let mut wrote_idat = false;
+    while offset + 12 <= encoded.len() {
+        let length = u32::from_be_bytes([
+            encoded[offset],
+            encoded[offset + 1],
+            encoded[offset + 2],
+            encoded[offset + 3],
+        ]) as usize;
+        let next = offset + 12 + length;
+        if &encoded[offset + 4..offset + 8] == b"IDAT" {
+            if !wrote_idat {
+                push_png_chunk(&mut rewritten, b"IDAT", &chrome_zlib[..split]);
+                push_png_chunk(&mut rewritten, b"IDAT", &chrome_zlib[split..]);
+                wrote_idat = true;
+            }
+        } else {
+            rewritten.extend_from_slice(&encoded[offset..next]);
+        }
+        offset = next;
+    }
+    if wrote_idat && png_decodes(&rewritten) {
+        encoded = rewritten;
+    }
+    encoded
+}
+
+fn png_pixels_match(encoded: &[u8], expected: &[u8]) -> bool {
+    let decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let Some(size) = reader.output_buffer_size() else {
+        return false;
+    };
+    if size != expected.len() {
+        return false;
+    }
+    let mut pixels = vec![0; size];
+    reader.next_frame(&mut pixels).is_ok()
+        && pixels == expected
+        && reader.finish().is_ok()
+}
+
+fn canvas_zlib_png(encoded: Vec<u8>, expected_pixels: &[u8]) -> Vec<u8> {
+    if encoded.len() < 8 || &encoded[..8] != b"\x89PNG\r\n\x1a\n" {
+        return encoded;
+    }
+
+    let mut offset = 8;
+    let mut idat = Vec::new();
+    while offset + 12 <= encoded.len() {
+        let length = u32::from_be_bytes([
+            encoded[offset],
+            encoded[offset + 1],
+            encoded[offset + 2],
+            encoded[offset + 3],
+        ]) as usize;
+        let Some(next) = offset.checked_add(12).and_then(|end| end.checked_add(length)) else {
+            return encoded;
+        };
+        if next > encoded.len() {
+            return encoded;
+        }
+        if &encoded[offset + 4..offset + 8] == b"IDAT" {
+            idat.extend_from_slice(&encoded[offset + 8..offset + 8 + length]);
+        }
+        offset = next;
+    }
+    if idat.len() < 7 || idat[2] & 1 != 1 {
+        return encoded;
+    }
+
+    // libpng's final empty block does not match Chromium's. Change the data
+    // block to non-final, byte-align it, then add Chromium's sync flush and
+    // final empty block. The padding length depends on the generated Huffman
+    // stream, so select the candidate that still decodes to the same pixels.
+    for padding in 0..=8 {
+        let mut zlib = Vec::with_capacity(idat.len() + 10);
+        zlib.extend_from_slice(&idat[..2]);
+        zlib.push(idat[2] & 0xfe);
+        zlib.extend_from_slice(&idat[3..idat.len() - 4]);
+        zlib.resize(zlib.len() + padding, 0);
+        zlib.extend_from_slice(&[0xff, 0xff, 3, 0]);
+        zlib.extend_from_slice(&idat[idat.len() - 4..]);
+
+        let split = zlib.len() - 6;
+        let mut rewritten = Vec::with_capacity(encoded.len() + padding + 6);
+        rewritten.extend_from_slice(&encoded[..8]);
+        offset = 8;
+        let mut wrote_idat = false;
+        while offset + 12 <= encoded.len() {
+            let length = u32::from_be_bytes([
+                encoded[offset],
+                encoded[offset + 1],
+                encoded[offset + 2],
+                encoded[offset + 3],
+            ]) as usize;
+            let next = offset + 12 + length;
+            if &encoded[offset + 4..offset + 8] == b"IDAT" {
+                if !wrote_idat {
+                    push_png_chunk(&mut rewritten, b"IDAT", &zlib[..split]);
+                    push_png_chunk(&mut rewritten, b"IDAT", &zlib[split..]);
+                    wrote_idat = true;
+                }
+            } else {
+                rewritten.extend_from_slice(&encoded[offset..next]);
+            }
+            offset = next;
+        }
+        let mut decoded = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(zlib.as_slice());
+        let zlib_valid = std::io::Read::read_to_end(&mut decoder, &mut decoded).is_ok();
+        if wrote_idat
+            && zlib_valid
+            && png_pixels_match(&rewritten, expected_pixels)
+        {
+            return rewritten;
+        }
+    }
+    encoded
+}
+
+#[op2]
+#[string]
+fn op_canvas_encode_png(
+    width: u32,
+    height: u32,
+    #[buffer] pixels: JsBuffer,
+    canvas2d: bool,
+) -> String {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0
+        || height == 0
+        || expected != Some(pixels.len())
+        || width > 32_767
+        || height > 32_767
+    {
+        return "data:,".to_string();
+    }
+
+    let mut encoded = Vec::new();
+    let result = (|| -> Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::new(&mut encoded, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_deflate_compression(png::DeflateCompression::Level(1));
+        encoder.set_filter(png::Filter::Up);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(pixels.as_ref())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => format!(
+            "data:image/png;base64,{}",
+            BASE64.encode(if canvas2d {
+                canvas_zlib_png(encoded, pixels.as_ref())
+            } else {
+                chrome_zlib_png(encoded)
+            })
+        ),
+        Err(_) => "data:,".to_string(),
+    }
+}
+
+#[cfg(feature = "render")]
+fn canvas_arial_bytes() -> Option<&'static [u8]> {
+    static ARIAL: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    ARIAL
+        .get_or_init(|| {
+            #[cfg(windows)]
+            let path = std::path::Path::new(r"C:\Windows\Fonts\arial.ttf");
+            #[cfg(not(windows))]
+            let path = std::path::Path::new(
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            );
+            std::fs::read(path).ok()
+        })
+        .as_deref()
+}
+
+#[cfg(feature = "render")]
+fn canvas_arial_scale(font_size: f64, font: &ab_glyph::FontRef<'_>) -> ab_glyph::PxScale {
+    use ab_glyph::Font;
+
+    let pixels = font
+        .units_per_em()
+        .map(|em| font_size as f32 * font.height_unscaled() / em)
+        .unwrap_or(font_size as f32);
+    ab_glyph::PxScale::from(pixels)
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_canvas_text_metrics(
+    #[string] text: &str,
+    font_size: f64,
+    #[string] family: &str,
+) -> String {
+    use ab_glyph::{Font, FontRef, ScaleFont, point};
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !font_size.is_finite()
+            || font_size <= 0.0
+            || !family.to_ascii_lowercase().contains("arial")
+        {
+            return String::new();
+        }
+        let Some(font_bytes) = canvas_arial_bytes() else {
+            return String::new();
+        };
+        let Ok(font) = FontRef::try_from_slice(font_bytes) else {
+            return String::new();
+        };
+        let scale = canvas_arial_scale(font_size, &font);
+        let scaled = font.as_scaled(scale);
+        let pixels = scale.y;
+        let mut advance = 0.0f32;
+        let mut previous = None;
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for character in text.chars() {
+            let id = font.glyph_id(character);
+            if let Some(previous) = previous {
+                advance += scaled.kern(previous, id);
+            }
+            if let Some(outline) = font.outline_glyph(id.with_scale_and_position(
+                pixels,
+                point(advance, 0.0),
+            )) {
+                let bounds = outline.px_bounds();
+                left = left.min(bounds.min.x);
+                right = right.max(bounds.max.x);
+                top = top.min(bounds.min.y);
+                bottom = bottom.max(bounds.max.y);
+            }
+            advance += scaled.h_advance(id);
+            previous = Some(id);
+        }
+        if !left.is_finite() {
+            return "0,0,0,0".to_string();
+        }
+        let quantize = |value: f32| (value as f64).floor();
+        [
+            quantize((-left).max(0.0)),
+            quantize(right.max(0.0)),
+            quantize((-top).max(0.0)),
+            quantize(bottom.max(0.0)),
+        ]
+        .map(|value| value.to_string())
+        .join(",")
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_canvas_text_metrics panicked");
+        String::new()
+    })
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[buffer]
+fn op_canvas_text_mask(
+    width: u32,
+    height: u32,
+    #[string] text: &str,
+    font_size: f64,
+    #[string] family: &str,
+    x: f64,
+    y: f64,
+    #[string] baseline: &str,
+    #[string] align: &str,
+) -> Vec<u8> {
+    use ab_glyph::{Font, FontRef, ScaleFont, point};
+
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if width == 0
+            || height == 0
+            || width > 32_767
+            || height > 32_767
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || !family.to_ascii_lowercase().contains("arial")
+        {
+            return Vec::new();
+        }
+        let Some(font_bytes) = canvas_arial_bytes() else {
+            return Vec::new();
+        };
+        let Ok(font) = FontRef::try_from_slice(font_bytes) else {
+            return Vec::new();
+        };
+        let scale = canvas_arial_scale(font_size, &font);
+        let pixels = scale.y;
+        let scaled = font.as_scaled(scale);
+        let chars: Vec<(usize, ab_glyph::GlyphId, f32)> = {
+            let mut advance = 0.0f32;
+            let mut previous = None;
+            text.char_indices()
+                .map(|(byte, character)| {
+                    let id = font.glyph_id(character);
+                    if let Some(previous) = previous {
+                        advance += scaled.kern(previous, id);
+                    }
+                    let x = advance;
+                    advance += scaled.h_advance(id);
+                    previous = Some(id);
+                    (byte, id, x)
+                })
+                .collect()
+        };
+        let brush_advance = chars
+            .last()
+            .map(|(_, id, x)| x + scaled.h_advance(*id))
+            .unwrap_or(0.0);
+        let ink = chars.iter().filter_map(|(_, id, x)| {
+            font.outline_glyph(id.with_scale_and_position(
+                pixels,
+                point(*x, 0.0),
+            ))
+            .map(|outline| outline.px_bounds())
+        });
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for bounds in ink {
+            left = left.min(bounds.min.x);
+            right = right.max(bounds.max.x);
+            top = top.min(bounds.min.y);
+            bottom = bottom.max(bounds.max.y);
+        }
+        if !left.is_finite() {
+            return vec![0u8; (width as usize) * (height as usize)];
+        }
+        let actual_ascent = (-top).max(0.0);
+        let actual_descent = bottom.max(0.0);
+        let baseline_offset = match baseline {
+            "top" => actual_ascent + 1.0,
+            "middle" => (actual_ascent - actual_descent) / 2.0,
+            "bottom" => -scaled.ascent(),
+            "hanging" => actual_ascent - 1.0,
+            "ideographic" => -scaled.ascent(),
+            _ => 0.0,
+        };
+        let align_offset = match align {
+            "center" => -brush_advance / 2.0,
+            "right" | "end" => -brush_advance,
+            _ => 0.0,
+        };
+        let origin_x = x as f32 + align_offset;
+        let origin_y = y as f32 + baseline_offset;
+        let mut mask = vec![0u8; (width as usize) * (height as usize)];
+        for (_, id, advance) in chars {
+            let glyph = id.with_scale_and_position(
+                pixels,
+                point(origin_x + advance, origin_y),
+            );
+            let Some(outline) = font.outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if px >= 0 && px < width as i32 && py >= 0 && py < height as i32 {
+                    let index = py as usize * width as usize + px as usize;
+                    let coverage = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    mask[index] = mask[index].max(coverage);
+                }
+            });
+        }
+        mask
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_canvas_text_mask panicked; falling back to JS text");
+        Vec::new()
+    })
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -2842,6 +3306,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
     }
     if cmd == "performance_time_origin" {
         return shared.borrow().navigation_timing.time_origin.to_string();
+    }
+    if cmd == "performance_now" {
+        let elapsed = shared.borrow().navigation_timing.origin.elapsed();
+        return (elapsed.as_secs_f64() * 1_000.0).to_string();
     }
     if cmd == "performance_timing" {
         let state = shared.borrow();
@@ -4978,7 +5446,7 @@ async fn fetch_url_inner(
 
     let user_agent = match &http_client {
         Some(client) => client.user_agent.read().await.clone(),
-        None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
+        None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36".to_string(),
     };
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
@@ -9100,12 +9568,67 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
     })
 }
 
+unsafe extern "C" {
+    fn obscura_v8_mark_object_template_undetectable(
+        object_template: *const v8::ObjectTemplate,
+    );
+}
+
+#[op2(reentrant)]
+fn op_create_html_all_collection<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    prototype: v8::Local<'s, v8::Object>,
+    entries: v8::Local<'s, v8::Array>,
+) -> Result<v8::Local<'s, v8::Object>, deno_error::JsErrorBox> {
+    let template = v8::ObjectTemplate::new(scope);
+    unsafe {
+        obscura_v8_mark_object_template_undetectable(
+            &*template as *const v8::ObjectTemplate,
+        );
+    }
+    let object = template.new_instance(scope).ok_or_else(|| {
+        deno_error::JsErrorBox::generic("Could not create HTMLAllCollection")
+    })?;
+    object.set_prototype(scope, prototype.into());
+
+    let length = entries.length();
+    if length % 2 != 0 {
+        return Err(deno_error::JsErrorBox::type_error(
+            "HTMLAllCollection properties must be key/value pairs",
+        ));
+    }
+    let mut index = 0;
+    while index < length {
+        let key = entries
+            .get_index(scope, index)
+            .and_then(|value| v8::Local::<v8::Name>::try_from(value).ok())
+            .ok_or_else(|| deno_error::JsErrorBox::type_error(
+                "HTMLAllCollection property name must be a string or symbol",
+            ))?;
+        let value = entries
+            .get_index(scope, index + 1)
+            .ok_or_else(|| deno_error::JsErrorBox::type_error(
+                "HTMLAllCollection property value is missing",
+            ))?;
+        if object.set(scope, key.into(), value.into()) != Some(true) {
+            return Err(deno_error::JsErrorBox::generic(
+                "Could not initialize HTMLAllCollection property",
+            ));
+        }
+        index += 2;
+    }
+    Ok(object)
+}
+
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_performance_now(),
+        op_canvas_encode_png(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
+        op_create_html_all_collection(),
         op_script_mark_started(),
         op_execute_classic_script(),
         op_script_try_start(),
@@ -9179,6 +9702,8 @@ pub fn build_extension() -> Extension {
         ops.push(op_set_dynamic_fonts());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
+        ops.push(op_canvas_text_metrics());
+        ops.push(op_canvas_text_mask());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
