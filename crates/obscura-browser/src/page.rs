@@ -3407,6 +3407,7 @@ impl Page {
             return;
         }
         let settle_started = std::time::Instant::now();
+        let mut settled_navigations = 0usize;
         // Pump, then give any frame document that finished fetching a realm of
         // its own. Attaching one runs its scripts, which can start timers,
         // fetches and further frames, so keep alternating until no new frame
@@ -3433,7 +3434,10 @@ impl Page {
             {
                 self.queue_pending_render_resources();
             }
-            if !self.advance_frames().await {
+            let frame_activity = self.advance_frames().await;
+            let navigation_activity =
+                self.settle_pending_navigation(&mut settled_navigations).await;
+            if !frame_activity && !navigation_activity {
                 break;
             }
         }
@@ -3466,14 +3470,61 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+        let mut settled_navigations = 0usize;
+        // Preserve the full requested wall-clock delay, but pump in slices so
+        // a reload requested by a timer can commit before the remaining delay
+        // is spent running the replacement document.
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            let slice_ms = remaining
+                .min(std::time::Duration::from_millis(100))
+                .as_millis() as u64;
+            if slice_ms == 0 {
+                break;
+            }
+            if let Some(js) = &mut self.js {
+                Self::settle_runtime_for_duration(js, slice_ms).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(slice_ms)).await;
+            }
+            self.settle_pending_navigation(&mut settled_navigations).await;
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
+        // Keep the existing fixed-wait behavior for child frames: give them
+        // their realms once at the end rather than interleaving frame work.
         self.advance_frames().await;
+    }
+
+    /// Commit a document navigation queued by a timer or other deferred work
+    /// while a caller is settling the page. Same-document history is synced,
+    /// but it does not keep the adaptive loop active: its task queue was
+    /// already pumped, and treating route updates as activity can turn a
+    /// frequently mutating SPA into a full-budget settle.
+    async fn settle_pending_navigation(&mut self, count: &mut usize) -> bool {
+        match self.process_pending_navigation_outcome().await {
+            Ok(PendingNavigationOutcome::None) => false,
+            Ok(PendingNavigationOutcome::SameDocument) => false,
+            Ok(PendingNavigationOutcome::Document) => {
+                *count = count.saturating_add(1);
+                if *count >= self.navigation_chain_limit() {
+                    tracing::warn!(
+                        navigations = *count,
+                        limit = self.navigation_chain_limit(),
+                        "stopping deferred navigation chain at its limit"
+                    );
+                    return false;
+                }
+                tracing::debug!(
+                    navigations = *count,
+                    "followed deferred navigation during settle"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!("deferred navigation during settle failed: {error}");
+                false
+            }
+        }
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -6818,6 +6869,180 @@ mod tests {
             true,
         ));
         super::Page::new(name.to_string(), context)
+    }
+
+    async fn challenge_reload_server(
+        name: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "connection closed before request headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let passed = request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("cookie: challenge=1"));
+                let body = if passed {
+                    format!("<!doctype html><title>Passed</title><p>{name}</p>")
+                } else {
+                    "<!doctype html><title>Challenge</title><script>\
+                     setTimeout(() => {\
+                       document.cookie='challenge=1; Path=/';\
+                       location.reload();\
+                     }, 20);\
+                     </script>"
+                        .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (base, server)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settling_follows_a_reload_scheduled_after_load() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, server) = challenge_reload_server("adaptive settle").await;
+        let mut page = page_without_chain_limit("settle-deferred-reload");
+        let url = format!("{base}/challenge");
+
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        page.settle(1_000).await;
+
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        assert_eq!(
+            page.evaluate("document.body.textContent"),
+            serde_json::json!("adaptive settle")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("settle did not follow the deferred reload")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_follows_a_reload_scheduled_after_load() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, server) = challenge_reload_server("fixed settle").await;
+        let mut page = page_without_chain_limit("fixed-settle-deferred-reload");
+        let url = format!("{base}/challenge");
+
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        let settle_started = std::time::Instant::now();
+        page.settle_for_duration(500).await;
+        assert!(
+            settle_started.elapsed() >= std::time::Duration::from_millis(500),
+            "fixed settle must retain its requested wall-clock delay"
+        );
+
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        assert_eq!(
+            page.evaluate("document.body.textContent"),
+            serde_json::json!("fixed settle")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("fixed settle did not follow the deferred reload")
+            .unwrap();
+    }
+
+    async fn looping_reload_server(
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..64 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "connection closed before request headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                server_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = "<!doctype html><title>Loop</title><script>\
+                            setTimeout(() => location.reload(), 20);\
+                            </script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (base, requests, server)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_stops_a_deferred_reload_chain_at_its_limit() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, requests, server) = looping_reload_server().await;
+        let mut page = page_without_chain_limit("settle-navigation-chain-limit");
+        page.set_navigation_chain_limit(1);
+        let url = format!("{base}/loop");
+
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Loop");
+        tokio::time::timeout(std::time::Duration::from_secs(2), page.settle(5_000))
+            .await
+            .expect("settle did not stop at the navigation chain limit");
+
+        assert_eq!(page.title, "Loop");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "settle must commit one deferred reload and stop"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_document_navigation_does_not_extend_settle_activity() {
+        let url = "data:text/html,<title>SPA</title>";
+        let mut page = page_without_chain_limit("settle-same-document-activity");
+        page.navigate(url).await.unwrap();
+        page.evaluate("history.pushState({ route: 1 }, '', '#route')");
+
+        let mut settled_navigations = 0;
+        assert!(
+            !page
+                .settle_pending_navigation(&mut settled_navigations)
+                .await,
+            "same-document history must be synchronized without extending adaptive settle"
+        );
+        assert_eq!(settled_navigations, 0);
+        assert_eq!(page.url_string(), format!("{url}#route"));
     }
 
     /// The only place where the name of the environment variable is checked
